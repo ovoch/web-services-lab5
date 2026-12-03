@@ -1,0 +1,114 @@
+name: Lab5 CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-unit-tests:
+    name: "Stage 1: Build & Unit Tests"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run Unit Tests
+        env:
+          JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
+        run: pytest tests/test_unit.py -v
+
+      - name: Build Docker image
+        run: docker build -t lab5-jwt-auth:ci-check .
+
+  staging-and-integration-tests:
+    name: "Stage 2: Staging Deploy & Integration Tests"
+    needs: build-and-unit-tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+          POSTGRES_DB: auth_staging_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DATABASE_URL: postgresql+asyncpg://test_user:test_password@127.0.0.1:5432/auth_staging_db
+      JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
+      APP_ENV: staging
+      APP_VERSION: "1.0.0-staging"
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run Integration Tests against PostgreSQL
+        run: pytest tests/test_integration.py -v
+
+      - name: Start Staging Server & Smoke Test
+        run: |
+          uvicorn main:app --host 0.0.0.0 --port 8000 &
+          SERVER_PID=$!
+          curl --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
+          echo ""
+          curl --fail http://127.0.0.1:8000/metrics
+          echo ""
+          kill $SERVER_PID
+
+  deploy-production:
+    name: "Stage 3: Deploy Production"
+    needs: staging-and-integration-tests
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push immutable & latest tags
+        run: |
+          IMAGE="ghcr.io/${{ github.repository }}"
+          IMAGE="${IMAGE,,}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          docker build -t "${IMAGE}:sha-${SHORT_SHA}" -t "${IMAGE}:latest" .
+          docker push "${IMAGE}:sha-${SHORT_SHA}"
+          docker push "${IMAGE}:latest"
+
+      - name: Trigger Production Webhook (optional)
+        if: ${{ secrets.DEPLOY_WEBHOOK_URL != '' }}
+        run: curl -X POST --fail "${{ secrets.DEPLOY_WEBHOOK_URL }}"
