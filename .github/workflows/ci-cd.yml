@@ -7,8 +7,7 @@ on:
     branches: [main]
 
 permissions:
-  contents: read
-  packages: write
+  contents: write
 
 jobs:
   build-and-unit-tests:
@@ -32,8 +31,8 @@ jobs:
           JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
         run: pytest tests/test_unit.py -v
 
-      - name: Build Docker image
-        run: docker build -t lab5-jwt-auth:ci-check .
+      - name: Build check (compile Python bytecode)
+        run: python -m compileall -q .
 
   staging-and-integration-tests:
     name: "Stage 2: Staging Deploy & Integration Tests"
@@ -89,25 +88,54 @@ jobs:
     needs: staging-and-integration-tests
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: prod_user
+          POSTGRES_PASSWORD: prod_password
+          POSTGRES_DB: auth_prod_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push immutable & latest tags
+      - name: Build Production Docker image & verify container health
+        env:
+          JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
         run: |
-          IMAGE="ghcr.io/${{ github.repository }}"
-          IMAGE="${IMAGE,,}"
-          SHORT_SHA="${GITHUB_SHA::7}"
-          docker build -t "${IMAGE}:sha-${SHORT_SHA}" -t "${IMAGE}:latest" .
-          docker push "${IMAGE}:sha-${SHORT_SHA}"
-          docker push "${IMAGE}:latest"
+          TAG="v-sha-${GITHUB_SHA::7}"
+          docker build --build-arg APP_VERSION="${TAG}" -t "lab5-jwt-auth:${TAG}" .
+          docker run -d --name lab5-prod --network host \
+            -e DATABASE_URL="postgresql+asyncpg://prod_user:prod_password@127.0.0.1:5432/auth_prod_db" \
+            -e JWT_SECRET \
+            -e APP_ENV="production" \
+            "lab5-jwt-auth:${TAG}"
+          curl --fail --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
+          echo ""
+          curl --fail http://127.0.0.1:8000/metrics
+          echo ""
+          docker stop lab5-prod && docker rm lab5-prod
+          docker save "lab5-jwt-auth:${TAG}" | gzip > "lab5-${TAG}.tar.gz"
+
+      - name: Publish Production Release to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v-sha-${GITHUB_SHA::7}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "lab5-${TAG}.tar.gz" --clobber
+          else
+            gh release create "${TAG}" "lab5-${TAG}.tar.gz" \
+              --title "Release ${TAG}" \
+              --notes "Automated production release for commit ${GITHUB_SHA}"
+          fi
 
       - name: Trigger Production Webhook (optional)
         env:

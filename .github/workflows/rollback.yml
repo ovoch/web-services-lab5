@@ -4,34 +4,52 @@ on:
   workflow_dispatch:
     inputs:
       target_tag:
-        description: "Stable Docker image tag (e.g. sha-4b2a19f)"
+        description: "Stable release tag to rollback to (e.g. v-sha-4b2a19f)"
         required: true
         type: string
 
 permissions:
-  contents: read
-  packages: write
+  contents: write
 
 jobs:
   rollback:
     name: "Rollback Production to target_tag"
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: prod_user
+          POSTGRES_PASSWORD: prod_password
+          POSTGRES_DB: auth_prod_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     steps:
-      - name: Log in to GitHub Container Registry (GHCR)
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Retag stable image as latest
+      - name: Download stable release Docker image & verify rollback
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
+          TARGET: ${{ inputs.target_tag }}
         run: |
-          IMAGE="ghcr.io/${{ github.repository }}"
-          IMAGE="${IMAGE,,}"
-          TARGET="${{ inputs.target_tag }}"
-          docker pull "${IMAGE}:${TARGET}"
-          docker tag "${IMAGE}:${TARGET}" "${IMAGE}:latest"
-          docker push "${IMAGE}:latest"
+          gh release download "${TARGET}" \
+            --repo "${{ github.repository }}" \
+            --pattern "*.tar.gz" \
+            --output rollback-image.tar.gz
+          docker load -i rollback-image.tar.gz
+          docker run -d --name lab5-rollback --network host \
+            -e DATABASE_URL="postgresql+asyncpg://prod_user:prod_password@127.0.0.1:5432/auth_prod_db" \
+            -e JWT_SECRET \
+            -e APP_ENV="production" \
+            "lab5-jwt-auth:${TARGET}"
+          curl --fail --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
+          echo ""
+          docker stop lab5-rollback && docker rm lab5-rollback
+          echo "Successfully rolled back and verified ${TARGET}"
 
       - name: Trigger Production Redeploy Webhook (optional)
         env:
