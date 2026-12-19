@@ -1,37 +1,58 @@
-# Лабораторная работа №5 — JWT Auth (Вариант 15) + Тесты + Мониторинг + CI/CD
+# Лабораторная работа №5 — JWT Auth (Вариант 15) + Unit/Integration/E2E + Staging/Production + CI/CD
 
-Проект является прямым развитием Лабораторной работы №4 (`models.py`, `schemas.py`, `repository.py`, `service.py`, `routes.py` сохранены 1-в-1).
+Прямое развитие Лабораторной работы №4 (`models.py`, `schemas.py`, `repository.py`, `service.py`, `routes.py` сохранены 1-в-1).
 
-## Быстрый старт (Docker Compose)
+## 1. Раздельные среды Staging и Production (Docker Compose)
+
+Обе среды изолированы (отдельные БД, порты, тома и `APP_ENV`) и могут работать параллельно:
+
 ```powershell
-docker compose up --build -d
-docker compose ps
-```
-Открой в браузере:
-- Swagger UI: http://127.0.0.1:8000/docs
-- Healthcheck: http://127.0.0.1:8000/health
-- Metrics: http://127.0.0.1:8000/metrics
+# Поднять Staging (http://127.0.0.1:8001, БД lab5_staging на порту 5437)
+docker compose -p lab5-staging -f docker-compose.staging.yml up --build -d
 
-## Локальный запуск тестов
-1. Скопируй `.env.example` в `.env`:
+# Поднять Production (http://127.0.0.1:8000, БД lab5_prod на порту 5436)
+docker compose -p lab5-prod -f docker-compose.prod.yml up --build -d
+```
+
+Проверка сред:
+- **Staging:** http://127.0.0.1:8001/health | http://127.0.0.1:8001/metrics | http://127.0.0.1:8001/docs
+- **Production:** http://127.0.0.1:8000/health | http://127.0.0.1:8000/metrics | http://127.0.0.1:8000/docs
+
+Остановка:
+```powershell
+docker compose -p lab5-staging -f docker-compose.staging.yml down -v
+docker compose -p lab5-prod -f docker-compose.prod.yml down -v
+```
+
+## 2. Все 3 уровня тестирования локально (Unit + Integration + E2E + Coverage)
+
+1. Скопируй `.env.example` в `.env` и установи dev-зависимости:
 ```powershell
 Copy-Item .env.example .env
-```
-2. Установи зависимости и запусти юнит-тесты:
-```powershell
 py -m pip install -r requirements-dev.txt
+```
+2. **Unit-тесты** (без БД):
+```powershell
 pytest tests/test_unit.py -v
 ```
-3. Создай базу `lab5` в локальном PostgreSQL и запусти интеграционные тесты:
+3. **Unit + Integration-тесты с отчётом покрытия (Coverage)** (требуется локальная БД `lab5`):
 ```powershell
-py -c "import asyncio, asyncpg; loop = asyncio.new_event_loop(); c = loop.run_until_complete(asyncpg.connect('postgresql://postgres:321456@127.0.0.1:5432/postgres')); loop.run_until_complete(c.execute('CREATE DATABASE lab5')); loop.run_until_complete(c.close()); loop.close(); print('DB lab5 created!')"
-pytest tests/test_integration.py -v
+pytest tests/test_unit.py tests/test_integration.py -v --cov --cov-report=term-missing
+```
+4. **Live E2E-тесты** против поднятых контейнеров Staging и Production:
+```powershell
+# Против Staging (:8001)
+$env:E2E_BASE_URL="http://127.0.0.1:8001"; $env:E2E_EXPECTED_ENV="staging"; pytest tests/test_e2e.py -v
+
+# Против Production (:8000)
+$env:E2E_BASE_URL="http://127.0.0.1:8000"; $env:E2E_EXPECTED_ENV="production"; pytest tests/test_e2e.py -v
 ```
 
-## CI/CD на GitHub Actions
-1. Запушь папку `lab5` в ветку `main` репозитория на GitHub.
-2. На вкладке **Actions** автоматически запустятся 3 стадии:
-   - `Stage 1: Build & Unit Tests`
-   - `Stage 2: Staging Deploy & Integration Tests` (с service-контейнером `postgres:16-alpine`)
-   - `Stage 3: Deploy Production` (публикация в GHCR с тегами `sha-...` и `latest`)
-3. Для отката открой **Actions -> Rollback Production -> Run workflow** и укажи стабильный тег `sha-...`.
+## 3. CI/CD на GitHub Actions (GitHub Environments + Releases + Rollback)
+
+- **Stage 1 (`build-and-unit-tests`):** юнит-тесты + проверка компиляции.
+- **Stage 2 (`staging-and-integration-tests`, environment: `staging`):** PostgreSQL 16 + Unit/Integration с отчётом покрытия `--cov` + запуск живого Staging-сервера и прогон `tests/test_e2e.py`.
+- **Stage 3 (`deploy-production`, environment: `production`):** сборка Docker-образа с тегом `v-sha-<commit>`, запуск живого Production-контейнера + прогон `tests/test_e2e.py` + публикация образа в **GitHub Releases**.
+- **Rollback (`rollback.yml`, environment: `production`):** скачивание стабильного тега из GitHub Releases, запуск контейнера и повторная верификация через `tests/test_e2e.py`.
+
+Опционально в настройках репозитория (**Settings → Environments → production → Deployment protection rules**) можно включить **Required reviewers**, чтобы перед Stage 3 запрашивалось ручное подтверждение (Continuous Delivery).

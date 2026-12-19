@@ -1,5 +1,11 @@
 import pytest
 
+from database import async_session
+from repository import AuthRepository
+from security import hash_password
+
+pytestmark = pytest.mark.integration
+
 
 @pytest.mark.asyncio
 async def test_health_and_metrics(client):
@@ -45,6 +51,34 @@ async def test_signup_signin_and_rbac(client):
 
     assert (await client.get("/api/test/user", headers=headers)).status_code == 200
     assert (await client.get("/api/test/admin", headers=headers)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_role_access_allowed(client):
+    async with async_session() as session:
+        repo = AuthRepository(session)
+        user_role = await repo.get_role("user")
+        admin_role = await repo.get_role("admin")
+        pwd_hash = hash_password("AdminPass123!")
+        admin = await repo.create_user(
+            "superadmin",
+            "superadmin@example.com",
+            pwd_hash,
+            [r for r in (user_role, admin_role) if r is not None],
+        )
+        await repo.add_password_history(admin.id, pwd_hash)
+        await session.commit()
+
+    login = await client.post(
+        "/api/auth/signin",
+        json={"username": "superadmin", "password": "AdminPass123!"},
+    )
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    resp = await client.get("/api/test/admin", headers=headers)
+    assert resp.status_code == 200
+    assert "admin" in resp.json()["roles"]
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,8 @@ jobs:
   rollback:
     name: "Rollback Production to target_tag"
     runs-on: ubuntu-latest
+    environment:
+      name: production
     services:
       postgres:
         image: postgres:16-alpine
@@ -30,10 +32,24 @@ jobs:
           --health-timeout 5s
           --health-retries 5
     steps:
-      - name: Download stable release Docker image & verify rollback
+      - name: Checkout code (for E2E verification)
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install E2E test client
+        run: pip install pytest pytest-asyncio httpx
+
+      - name: Download stable release Docker image & verify rollback with E2E
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
+          ADMIN_USERNAME: admin
+          ADMIN_EMAIL: admin@example.com
+          ADMIN_PASSWORD: AdminPassword123!
           TARGET: ${{ inputs.target_tag }}
         run: |
           gh release download "${TARGET}" \
@@ -45,10 +61,14 @@ jobs:
             -e DATABASE_URL="postgresql+asyncpg://prod_user:prod_password@127.0.0.1:5432/auth_prod_db" \
             -e JWT_SECRET \
             -e APP_ENV="production" \
+            -e ADMIN_USERNAME \
+            -e ADMIN_EMAIL \
+            -e ADMIN_PASSWORD \
             "lab5-jwt-auth:${TARGET}"
+          trap "docker stop lab5-rollback && docker rm lab5-rollback || true" EXIT
           curl --fail --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
           echo ""
-          docker stop lab5-rollback && docker rm lab5-rollback
+          E2E_BASE_URL=http://127.0.0.1:8000 E2E_EXPECTED_ENV=production pytest tests/test_e2e.py -v
           echo "Successfully rolled back and verified ${TARGET}"
 
       - name: Trigger Production Redeploy Webhook (optional)

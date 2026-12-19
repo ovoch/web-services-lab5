@@ -35,9 +35,11 @@ jobs:
         run: python -m compileall -q .
 
   staging-and-integration-tests:
-    name: "Stage 2: Staging Deploy & Integration Tests"
+    name: "Stage 2: Staging Deploy, Integration & E2E Tests"
     needs: build-and-unit-tests
     runs-on: ubuntu-latest
+    environment:
+      name: staging
     services:
       postgres:
         image: postgres:16-alpine
@@ -57,6 +59,9 @@ jobs:
       JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
       APP_ENV: staging
       APP_VERSION: "1.0.0-staging"
+      ADMIN_USERNAME: admin
+      ADMIN_EMAIL: admin@example.com
+      ADMIN_PASSWORD: AdminPassword123!
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -70,24 +75,25 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements-dev.txt
 
-      - name: Run Integration Tests against PostgreSQL
-        run: pytest tests/test_integration.py -v
+      - name: Run Unit + Integration Tests with Coverage
+        run: pytest tests/test_unit.py tests/test_integration.py -v --cov --cov-report=term-missing
 
-      - name: Start Staging Server & Smoke Test
+      - name: Start Staging Server & Run Live E2E Tests
         run: |
           uvicorn main:app --host 0.0.0.0 --port 8000 &
           SERVER_PID=$!
-          curl --fail --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
+          trap "kill $SERVER_PID 2>/dev/null || true" EXIT
+          curl --fail --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
           echo ""
-          curl --fail http://127.0.0.1:8000/metrics
-          echo ""
-          kill $SERVER_PID
+          E2E_BASE_URL=http://127.0.0.1:8000 E2E_EXPECTED_ENV=staging pytest tests/test_e2e.py -v
 
   deploy-production:
-    name: "Stage 3: Deploy Production"
+    name: "Stage 3: Deploy Production & E2E Verification"
     needs: staging-and-integration-tests
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
     runs-on: ubuntu-latest
+    environment:
+      name: production
     services:
       postgres:
         image: postgres:16-alpine
@@ -106,9 +112,20 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Build Production Docker image & verify container health
+      - name: Set up Python 3.12 for E2E runner
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install E2E test client
+        run: pip install pytest pytest-asyncio httpx
+
+      - name: Build Production Docker Image & Run Live Production E2E Tests
         env:
           JWT_SECRET: ${{ secrets.JWT_SECRET || 'K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2' }}
+          ADMIN_USERNAME: admin
+          ADMIN_EMAIL: admin@example.com
+          ADMIN_PASSWORD: AdminPassword123!
         run: |
           TAG="v-sha-${GITHUB_SHA::7}"
           docker build --build-arg APP_VERSION="${TAG}" -t "lab5-jwt-auth:${TAG}" .
@@ -116,12 +133,14 @@ jobs:
             -e DATABASE_URL="postgresql+asyncpg://prod_user:prod_password@127.0.0.1:5432/auth_prod_db" \
             -e JWT_SECRET \
             -e APP_ENV="production" \
+            -e ADMIN_USERNAME \
+            -e ADMIN_EMAIL \
+            -e ADMIN_PASSWORD \
             "lab5-jwt-auth:${TAG}"
+          trap "docker stop lab5-prod && docker rm lab5-prod || true" EXIT
           curl --fail --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
           echo ""
-          curl --fail http://127.0.0.1:8000/metrics
-          echo ""
-          docker stop lab5-prod && docker rm lab5-prod
+          E2E_BASE_URL=http://127.0.0.1:8000 E2E_EXPECTED_ENV=production pytest tests/test_e2e.py -v
           docker save "lab5-jwt-auth:${TAG}" | gzip > "lab5-${TAG}.tar.gz"
 
       - name: Publish Production Release to GitHub Releases
@@ -134,7 +153,7 @@ jobs:
           else
             gh release create "${TAG}" "lab5-${TAG}.tar.gz" \
               --title "Release ${TAG}" \
-              --notes "Automated production release for commit ${GITHUB_SHA}"
+              --notes "Automated production release for commit ${GITHUB_SHA} (verified by Unit, Integration & E2E tests)"
           fi
 
       - name: Trigger Production Webhook (optional)

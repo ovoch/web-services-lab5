@@ -16,7 +16,10 @@ services:
       retries: 10
 
   app:
-    build: .
+    build:
+      context: .
+      args:
+        APP_VERSION: "1.0.0"
     environment:
       DATABASE_URL: postgresql+asyncpg://postgres:postgres_password@db:5432/lab5
       JWT_SECRET: K9x!mP2$vL8qR4#wZ7nB1@cT6yF3^jH5dG0&sA9*eU2

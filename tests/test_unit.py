@@ -16,6 +16,8 @@ from security import (
     verify_password,
 )
 
+pytestmark = pytest.mark.unit
+
 
 def test_bcrypt_unique_salts_and_verification():
     h1 = hash_password("Secret123!")
